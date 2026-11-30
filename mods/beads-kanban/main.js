@@ -111,7 +111,12 @@ export default class BeadsKanban extends View {
     const tabs = new Set((space.tabs ?? []).map((t) => t.id));
     const mine = panes().filter((p) => tabs.has(p.tab) && p.terminal && p.cwd);
     const pane = mine.find((p) => p.focused) ?? mine[0];
-    return { cwd: pane?.cwd ?? space.folder ?? null, on: space.machine ?? null };
+    // A pane that has wandered out of the space's folder (an agent cd'ing into another repo,
+    // as a quartermaster coordinator does) doesn't change what the space is about.
+    let cwd = pane?.cwd ?? space.folder ?? null;
+    const home = space.folder?.replace(/\/+$/, "");
+    if (home && cwd && cwd !== home && !cwd.startsWith(home + "/")) cwd = home;
+    return { cwd, on: space.machine ?? null };
   }
 
   async serial(fn) {
@@ -163,10 +168,16 @@ export default class BeadsKanban extends View {
         }
         if (!this.root.beads) { this.issues = null; this.error = null; this.at = Date.now(); return; }
         const started = Date.now();
-        const r = await this.bd(["--readonly", "list", "--all", "--json", "--flat", "-n", "0", ...hubArgs(this.root.hub)], this.root.on);
+        // Everything not closed, and only the closed ones the closed column shows: a shared
+        // hub's full list (closed reasons, descriptions) outgrows exec's 8 MiB. Cards need no
+        // free text (--brief); the detail beside the board reads it with bd show.
+        const scope = hubArgs(this.root.hub);
+        const r = await this.bd(["--readonly", "list", "--brief", "--json", "--flat", "-n", "0", ...scope], this.root.on);
         if (r.code !== 0) throw new Error(firstLine(r.stderr) || firstLine(r.stdout) || `bd exited ${r.code}`);
-        const list = parseJson(r.stdout);
-        this.issues = Array.isArray(list) ? list : [];
+        const c = await this.bd(["--readonly", "list", "--brief", "--json", "--flat", "--status", "closed", "--sort", "closed", "-n", String(CLOSED_SHOWN), ...scope], this.root.on);
+        if (c.code !== 0) throw new Error(firstLine(c.stderr) || firstLine(c.stdout) || `bd exited ${c.code}`);
+        const list = parseJson(r.stdout), closed = parseJson(c.stdout);
+        this.issues = [...(Array.isArray(list) ? list : []), ...(Array.isArray(closed) ? closed : [])];
         this.error = null; this.at = started;
       } catch (e) {
         this.error = firstLine(String(e?.message ?? e)); this.at = Date.now();

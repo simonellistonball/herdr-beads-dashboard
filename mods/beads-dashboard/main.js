@@ -155,7 +155,12 @@ function location(prev) {
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
   if (pane && !pane.terminal && prev && prev.space === (space?.id ?? null)) return prev;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: norm(pane?.cwd || f?.cwd || space?.folder || null), on, space: space?.id ?? null };
+  // A pane that has wandered out of its space's folder (an agent cd'ing into another repo,
+  // as a quartermaster coordinator does) doesn't change what the space is about.
+  let cwd = norm(pane?.cwd || f?.cwd || space?.folder || null);
+  const home = norm(space?.folder || null);
+  if (home && cwd && !under(cwd, home)) cwd = home;
+  return { cwd, on, space: space?.id ?? null };
 }
 
 // Whether this panel's block is on screen: no hidden ancestor, and the active child of
@@ -598,7 +603,7 @@ export default class Beads extends View {
           const started = Date.now();
           let entry;
           try {
-            const r = await this.bd(["--readonly", ...LOADS[data], ...hubArgs(root.hub)], root.beads, on);
+            const r = await this.bd(["--readonly", ...LOADS[data], ...(data === "all" && root.hub && hubArgs(root.hub)[0] !== "--label" ? ["--brief"] : []), ...hubArgs(root.hub)], root.beads, on);
             if (r.code !== 0) throw new Error(firstLine(r.stderr) || firstLine(r.stdout) || tx("bd endete mit {n}", { n: r.code }));
             const issues = parseJson(r.stdout);
             // `at` is when the load started, so the next tick after STALE reloads it.
