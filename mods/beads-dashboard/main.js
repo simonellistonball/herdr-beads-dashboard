@@ -197,8 +197,15 @@ const RESOLVE = [
   // scoped to this repo's issues by their repo:<origin name> label (H marks it, R names the repo).
   'h=; case "${BEADS_DIR:-}" in */.beads) h=$(dirname "$BEADS_DIR");; esac; [ -n "$h" ] || h="$HOME/.beads-hub"',
   'if [ -n "$g" ] && ok "$h"; then u=$(git remote get-url origin 2>/dev/null); n=$(basename "${u:-$g}" .git); echo "B $h"; echo "H 1"; echo "R $n"; fi',
+  // Outside any repo (a quartermaster coordinator's folder): the whole hub, scoped to the repos
+  // this machine's quartermaster manages (its config.toml `repos` keys, R a,b,c), else unscoped (R *).
+  'if [ -z "$g" ] && ok "$h"; then q="${XDG_CONFIG_HOME:-$HOME/.config}/quartermaster/config.toml"; r=; [ -f "$q" ] && r=$(sed -n "s/^repos *= *{\\(.*\\)}.*/\\1/p" "$q" | tr "," "\\n" | sed -n "s/^ *\\"\\{0,1\\}\\([A-Za-z0-9_.-]*\\)\\"\\{0,1\\} *=.*/\\1/p" | paste -sd, -); echo "B $h"; echo "H 1"; echo "R ${r:-*}"; fi',
   'exit 0',
 ].join("\n");
+
+// A shared hub's scope (R): one repo name, several (a,b,c: a coordinator's repos), or * (all).
+const hubArgs = (hub) => !hub || hub === "*" ? [] : hub.includes(",") ? ["--label-any", hub.split(",").map((n) => `repo:${n}`).join(",")] : ["--label", `repo:${hub}`];
+const hubName = (hub) => hub === "*" ? "hub" : hub?.includes(",") ? `${hub.split(",").length} repos` : hub;
 
 // A beads root's identity in caches: a shared hub is one list per repo label.
 const scopeOf = (root) => root?.hub ? `${root.beads}#${root.hub}` : root?.beads;
@@ -591,7 +598,7 @@ export default class Beads extends View {
           const started = Date.now();
           let entry;
           try {
-            const r = await this.bd(["--readonly", ...LOADS[data], ...(root.hub ? ["--label", `repo:${root.hub}`] : [])], root.beads, on);
+            const r = await this.bd(["--readonly", ...LOADS[data], ...hubArgs(root.hub)], root.beads, on);
             if (r.code !== 0) throw new Error(firstLine(r.stderr) || firstLine(r.stdout) || tx("bd endete mit {n}", { n: r.code }));
             const issues = parseJson(r.stdout);
             // `at` is when the load started, so the next tick after STALE reloads it.
@@ -621,7 +628,7 @@ export default class Beads extends View {
   openWide() {
     const w = this.wanted();
     if (!w.root?.beads) return;
-    run("tab.new", { name: `Beads · ${w.root.hub ?? base(w.root.beads)}`, mod: MOD, props: { wide: true, cwd: w.root.hub ? w.loc.cwd : w.root.beads, on: w.loc.on } });
+    run("tab.new", { name: `Beads · ${hubName(w.root.hub) ?? base(w.root.beads)}`, mod: MOD, props: { wide: true, cwd: w.root.hub ? w.loc.cwd : w.root.beads, on: w.loc.on } });
   }
 
   // The tree of one load, built once per load.
@@ -1998,7 +2005,7 @@ export default class Beads extends View {
       }
     }
 
-    const repo = root?.beads ? (root.hub ? `${root.hub} · ${base(root.beads)}` : base(root.beads)) : null;
+    const repo = root?.beads ? (root.hub ? `${hubName(root.hub)} · ${base(root.beads)}` : base(root.beads)) : null;
     const views = VIEWS.filter(v => this.wide || !v.wide);
     const segment = (v) => {
       const on = this.view === v.id;

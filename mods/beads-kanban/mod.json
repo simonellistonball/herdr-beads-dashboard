@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "Beads board",
+  "palette": [
+    { "title": "Beads board", "command": "tab.new", "args": { "name": "Board", "mod": "beads-kanban" }, "words": "beads kanban bd issues" }
+  ]
+}
