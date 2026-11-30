@@ -29,6 +29,14 @@ Commands: `focus`, `refresh`, `wide`, `view:overview|tree|ready|open|all`,
 
 See [RECIPE.md](RECIPE.md) for the full description.
 
+## Shared beads hub (fork)
+
+This fork also finds a shared beads hub: when a repo has no `.beads` of its own, the
+panel uses the hub `bd` itself would use (`$BEADS_DIR`, else `~/.beads-hub/.beads`) and
+shows only that repo's issues, the ones labelled `repo:<origin repo name>`
+(`git remote get-url origin`, without `.git`). The header reads `<repo> · <hub folder>`.
+Starting, closing and reopening work on the hub as usual.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

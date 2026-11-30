@@ -192,10 +192,16 @@ const RESOLVE = [
   'ok() { [ -f "$1/.beads/metadata.json" ] || [ -f "$1/.beads/config.yaml" ]; }',
   'd=$(pwd -P); g=$(git rev-parse --show-toplevel 2>/dev/null); echo "G $g"; echo "U $(git config user.name 2>/dev/null)"',
   'while :; do if ok "$d"; then echo "B $d"; exit 0; fi; [ "$d" = "${g:-/}" ] && break; [ "$d" = / ] && break; d=$(dirname "$d"); done',
-  'c=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null | tail -n 1); case "$c" in /*) ;; *) c=;; esac; if [ -n "$c" ]; then m=$(dirname "$c"); if [ "$m" != "$g" ] && ok "$m"; then echo "B $m"; fi; fi',
+  'c=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null | tail -n 1); case "$c" in /*) ;; *) c=;; esac; if [ -n "$c" ]; then m=$(dirname "$c"); if [ "$m" != "$g" ] && ok "$m"; then echo "B $m"; exit 0; fi; fi',
+  // No .beads of its own: a shared hub that bd itself would use (BEADS_DIR, else ~/.beads-hub),
+  // scoped to this repo's issues by their repo:<origin name> label (H marks it, R names the repo).
+  'h=; case "${BEADS_DIR:-}" in */.beads) h=$(dirname "$BEADS_DIR");; esac; [ -n "$h" ] || h="$HOME/.beads-hub"',
+  'if [ -n "$g" ] && ok "$h"; then u=$(git remote get-url origin 2>/dev/null); n=$(basename "${u:-$g}" .git); echo "B $h"; echo "H 1"; echo "R $n"; fi',
   'exit 0',
 ].join("\n");
 
+// A beads root's identity in caches: a shared hub is one list per repo label.
+const scopeOf = (root) => root?.hub ? `${root.beads}#${root.hub}` : root?.beads;
 const firstLine = (text) => (text || "").split("\n").map(l => l.trim()).find(Boolean)?.replace(/^Error:\s*/, "") ?? "";
 function parseJson(stdout) {
   const i = stdout.search(/[[{]/);
@@ -494,7 +500,8 @@ export default class Beads extends View {
       const r = await exec("sh", ["-c", RESOLVE], { cwd, on });
       const out = r.stdout.split("\n");
       const line = (p) => out.find(l => l.startsWith(p))?.slice(2).trim() || null;
-      return { beads: line("B "), git: line("G "), user: line("U "), at: Date.now() };
+      const hub = line("H ") === "1" ? line("R ") : null;
+      return { beads: line("B "), git: line("G "), user: line("U "), hub, at: Date.now() };
     }
     const git = async (args) => { try { const r = await exec("git", args, { cwd, on }); return r.code === 0 ? r.stdout.trim() : ""; } catch { return ""; } };
     const has = async (f) => { try { return (await readTextFile(f, { on })) !== null; } catch { return false; } };
@@ -529,7 +536,7 @@ export default class Beads extends View {
         for (const dir of [r.beads, r.git]) if (dir && dir.length > best && under(loc.cwd, dir)) { best = dir.length; root = r; }
       }
     }
-    const listKey = root?.beads ? `${loc.on}|${root.beads}|${dataOf(this.view)}` : null;
+    const listKey = root?.beads ? `${loc.on}|${scopeOf(root)}|${dataOf(this.view)}` : null;
     return { loc, rootKey, root, exact: Boolean(exact), listKey, list: listKey ? this.lists.get(listKey) : null };
   }
 
@@ -552,7 +559,7 @@ export default class Beads extends View {
     const w = this.wanted();
     if (!w.loc.cwd) return;
     if (this.open && w.root?.beads) {
-      const key = `${w.loc.on}|${w.root.beads}|${this.open}`, d = this.details.get(key);
+      const key = `${w.loc.on}|${scopeOf(w.root)}|${this.open}`, d = this.details.get(key);
       if (d && now - d.at > STALE) this.fetchDetail(key, this.open, w.root.beads, w.loc.on, cx);
     }
     if (this.loading) return;
@@ -579,12 +586,12 @@ export default class Beads extends View {
             cx.notify();
           }
           if (!root.beads) break;
-          const data = dataOf(this.view), listKey = `${on}|${root.beads}|${data}`, old = this.lists.get(listKey);
+          const data = dataOf(this.view), listKey = `${on}|${scopeOf(root)}|${data}`, old = this.lists.get(listKey);
           if (!this.old(old)) { if (this.wanted().listKey === listKey) break; continue; }
           const started = Date.now();
           let entry;
           try {
-            const r = await this.bd(["--readonly", ...LOADS[data]], root.beads, on);
+            const r = await this.bd(["--readonly", ...LOADS[data], ...(root.hub ? ["--label", `repo:${root.hub}`] : [])], root.beads, on);
             if (r.code !== 0) throw new Error(firstLine(r.stderr) || firstLine(r.stdout) || tx("bd endete mit {n}", { n: r.code }));
             const issues = parseJson(r.stdout);
             // `at` is when the load started, so the next tick after STALE reloads it.
@@ -614,7 +621,7 @@ export default class Beads extends View {
   openWide() {
     const w = this.wanted();
     if (!w.root?.beads) return;
-    run("tab.new", { name: `Beads · ${base(w.root.beads)}`, mod: MOD, props: { wide: true, cwd: w.root.beads, on: w.loc.on } });
+    run("tab.new", { name: `Beads · ${w.root.hub ?? base(w.root.beads)}`, mod: MOD, props: { wide: true, cwd: w.root.hub ? w.loc.cwd : w.root.beads, on: w.loc.on } });
   }
 
   // The tree of one load, built once per load.
@@ -639,7 +646,7 @@ export default class Beads extends View {
   ensureDetail(id, cx) {
     const w = this.wanted();
     if (!id || !w.root?.beads) return;
-    const key = `${w.loc.on}|${w.root.beads}|${id}`, d = this.details.get(key);
+    const key = `${w.loc.on}|${scopeOf(w.root)}|${id}`, d = this.details.get(key);
     if (!d || Date.now() - d.at > STALE) this.fetchDetail(key, id, w.root.beads, w.loc.on, cx);
   }
 
@@ -686,7 +693,7 @@ export default class Beads extends View {
 
   say(text, error, cx) {
     const w = this.wanted();
-    this.note = { text, error, at: Date.now(), repo: w.root?.beads ? `${w.loc.on}|${w.root.beads}` : null };
+    this.note = { text, error, at: Date.now(), repo: w.root?.beads ? `${w.loc.on}|${scopeOf(w.root)}` : null };
     cx.notify();
   }
 
@@ -696,7 +703,7 @@ export default class Beads extends View {
     if (!w.root?.beads || this.acting) return;
     if (kind === "close" && this.confirm !== issue.id) { this.confirm = issue.id; cx.notify(); return; }
     this.confirm = null;
-    const on = w.loc.on, root = w.root.beads, id = issue.id, repo = `${on}|${root}`;
+    const on = w.loc.on, root = w.root.beads, id = issue.id, repo = `${on}|${scopeOf(w.root)}`;
     const args = kind === "start" ? ["update", id, "--status", "in_progress"] : kind === "close" ? ["close", id] : ["reopen", id];
     const done = tx({ start: "gestartet", close: "geschlossen", reopen: "wieder geöffnet" }[kind]);
     this.acting = id; this.note = null;
@@ -1004,8 +1011,8 @@ export default class Beads extends View {
   // ---- detail pane (wide) ----
 
   panel(issues, isBlocked, loc, root, t, mono) {
-    const id = this.open, key = id ? `${loc.on}|${root.beads}|${id}` : null;
-    const all = this.lists.get(`${loc.on}|${root.beads}|all`)?.issues ?? null;
+    const id = this.open, key = id ? `${loc.on}|${scopeOf(root)}|${id}` : null;
+    const all = this.lists.get(`${loc.on}|${scopeOf(root)}|all`)?.issues ?? null;
     const issue = id ? (issues.find(i => i.id === id) ?? all?.find(i => i.id === id) ?? this.details.get(key)?.data ?? null) : null;
     if (!issue) {
       return v_flex().size_full().items_center().justify_center().gap(8).p(24).bg(t.surface)
@@ -1160,7 +1167,7 @@ export default class Beads extends View {
       const blocked = isBlocked(issue);
       if (issue.id === this.scrollTo) target = items.length;
       items.push(this.row(issue, blocked, t, mono, idWidth, prefix));
-      if (!this.wide && this.open === issue.id) items.push(this.detail(issue, blocked, `${loc.on}|${root.beads}|${issue.id}`, t, mono));
+      if (!this.wide && this.open === issue.id) items.push(this.detail(issue, blocked, `${loc.on}|${scopeOf(root)}|${issue.id}`, t, mono));
     }
     if (rows.length > drawn.length) items.push(this.moreRows(rows.length - drawn.length, t));
     if (this.scrollTo) { if (target >= 0) this.scroll.scroll_to_item(target); this.scrollTo = null; }
@@ -1318,7 +1325,7 @@ export default class Beads extends View {
   }
 
   listWide(issues, ctx, loc, root, t, mono) {
-    const all = this.lists.get(`${loc.on}|${root.beads}|all`)?.issues ?? null;
+    const all = this.lists.get(`${loc.on}|${scopeOf(root)}|all`)?.issues ?? null;
     const L = this.listRows(issues, all, ctx), { out, tree } = L;
     this.rows = L.rows;
     const q = this.filtering;
@@ -1571,7 +1578,7 @@ export default class Beads extends View {
       if (r.issue.id === this.scrollTo) target = items.length;
       items.push(this.treeRow(r, tree, t, mono, idW, prefix, active, cols));
       if (!this.wide && this.open === r.issue.id) {
-        items.push(this.detail(r.issue, tree.state(r.issue) === "blocked", `${loc.on}|${root.beads}|${r.issue.id}`, t, mono).ml(4 + (r.depth + 1) * INDENT));
+        items.push(this.detail(r.issue, tree.state(r.issue) === "blocked", `${loc.on}|${scopeOf(root)}|${r.issue.id}`, t, mono).ml(4 + (r.depth + 1) * INDENT));
       }
     }
     if (flat.length > drawn.length) items.push(this.moreRows(flat.length - drawn.length, t));
@@ -1946,7 +1953,7 @@ export default class Beads extends View {
     if (f?.terminal) this.lastTerminal = f.terminal;
     this.tick(cx);
     const w = this.wanted(), { loc, root, list } = w;
-    const repoKey = root?.beads ? `${loc.on}|${root.beads}` : null;
+    const repoKey = root?.beads ? `${loc.on}|${scopeOf(root)}` : null;
     if (repoKey !== this.repoKey) {
       // A repo change starts clean; the first repo keeps an issue asked for before it resolved.
       if (this.repoKey !== null) { this.open = null; this.confirm = null; }
@@ -1991,12 +1998,12 @@ export default class Beads extends View {
       }
     }
 
-    const repo = root?.beads ? base(root.beads) : null;
+    const repo = root?.beads ? (root.hub ? `${root.hub} · ${base(root.beads)}` : base(root.beads)) : null;
     const views = VIEWS.filter(v => this.wide || !v.wide);
     const segment = (v) => {
       const on = this.view === v.id;
       // A count only for the lists, and only while current: after a write, other views show none until reloaded.
-      const entry = isList(v.id) && root?.beads ? this.lists.get(`${loc.on}|${root.beads}|${v.data}`) : null;
+      const entry = isList(v.id) && root?.beads ? this.lists.get(`${loc.on}|${scopeOf(root)}|${v.data}`) : null;
       const n = entry && entry.at > 0 && !entry.error ? entry.issues?.length : undefined;
       return h_flex().id(`view-${v.id}`).h(24).px(this.wide ? 10 : 7).gap(5).items_center().rounded(6).cursor_pointer().text_size(12)
         .bg(on ? t.raised : t.chrome).text_color(on ? t.foreground : t.muted).when(on, el => el.border_1().border_color(t.border))
@@ -2008,7 +2015,7 @@ export default class Beads extends View {
     const iconButton = (id, child, tip, onClick) => div().id(id).size(22).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
       .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
       .on_click((_e, cx) => onClick(cx)).child(child);
-    const all = root?.beads ? this.lists.get(`${loc.on}|${root.beads}|all`) : null;
+    const all = root?.beads ? this.lists.get(`${loc.on}|${scopeOf(root)}|all`) : null;
 
     return v_flex().id("beads").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
       .text_color(t.foreground).text_size(13).track_focus(this.handle)
