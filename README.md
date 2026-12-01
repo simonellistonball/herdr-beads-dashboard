@@ -51,6 +51,27 @@ the hub scopes above, and runs `bd` on the space's machine, so a space on a remo
 another column to change its status. On a multi-repo board each card keeps its
 `repo:` label.
 
+Click a card for its detail beside the board: parent, labels, owner and dates, close
+reason, children with a progress bar, what blocks it and what it unblocks, other
+links (discovered-from, related), description, design, acceptance, notes and comments.
+Linked beads open in the same pane, on the board or not. One `bd show --brief-deps
+--include-dependents --include-comments` per bead (plain `bd show` on an older bd).
+
+For a link from the detail to a web page per bead (devhub, say), put
+`{"issueUrl": "https://host/beads/{id}"}` in `~/.config/herdr-app/beads.json`.
+
+## Bead text (fork)
+
+Workers append notes one line at a time (`AUTO: …`, `RAN: …`, `QUESTION: …`,
+`OPTIONS:` and a numbered list), which markdown runs together into one paragraph.
+Both mods lay bead text out with `beadtext.js` (the two copies are identical): every
+prose line is its own paragraph, lists, tables and code stay as written, a line that
+is only a label (`Acceptance:`) becomes a bold lead-in, and an inline run such as
+`(1) … (2) …` becomes a numbered list. Notes show as entries, each with its tag as a
+coloured lead-in (questions red, answers accent, done green, commands to run amber,
+`AUTO` dim), the `[worker L7 C6]` actor after it, and a rule down the side. Raw HTML
+is off, so a `<placeholder>` in a note stays text.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

@@ -7,6 +7,7 @@ import { View, div, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView, ScrollHandle, h_resizable, resizable_panel, HoverCard, Progress, ProgressTrack, ProgressIndicator,
   v_virtual_list, VirtualListScrollHandle, Scrollbar, ToggleGroup, Toggle } from "gpui-base";
 import { spaces, panes, focused, exec, theme, settings, layout, run, nextCommand, props, readTextFile, home } from "herdr";
+import { beadMarkdown, noteEntries, tagTone } from "./beadtext.js";
 
 // This mod's folder name: its own icons, and how it finds its copies in the layout.
 const MOD = "beads-dashboard";
@@ -1014,7 +1015,7 @@ export default class Beads extends View {
         .when(Boolean(d.close_reason), el => el.child(meta(tx("Grund"), d.close_reason))))
       .when(labels.length > 0, el => el.child(h_flex().flex_wrap().gap(4).children(labels.map(l => this.chip(l, t)))))
       .when(Boolean(text), el => el.child(div().max_h(260).overflow_hidden().text_size(12).text_color(t.foreground)
-        .child(TextView.markdown(`md-${issue.id}`, text.length > 3000 ? text.slice(0, 3000) + " …" : text))))
+        .child(TextView.markdown(`md-${issue.id}`, beadMarkdown(text.length > 3000 ? text.slice(0, 3000) + " …" : text)).raw_html(false))))
       .when(Boolean(deps), el => el.child(deps))
       .when((d.dependent_count ?? 0) > 0, el => el.child(div().text_size(11).text_color(t.dim).child(tx("{n} hängen hiervon ab", { n: d.dependent_count }))))
       .child(this.actionButtons(issue, t).pt(2));
@@ -1055,7 +1056,22 @@ export default class Beads extends View {
       const body = (text || "").trim();
       return v_flex().gap(6)
         .child(div().text_size(11).font_semibold().text_color(t.dim).child(title.toUpperCase()))
-        .child(div().text_size(12.5).text_color(t.foreground).child(TextView.markdown(`md-${k}-${issue.id}`, body.length > 20000 ? body.slice(0, 20000) + " …" : body)));
+        .child(div().text_size(12.5).text_color(t.foreground).child(TextView.markdown(`md-${k}-${issue.id}`, beadMarkdown(body.length > 20000 ? body.slice(0, 20000) + " …" : body)).raw_html(false).selectable(true)));
+    };
+    // Notes: one entry per appended line, its tag (AUTO, RAN, QUESTION…) as a coloured
+    // lead-in and a rule down the side, so the log reads as entries, not one paragraph.
+    const tone = (tag) => ({ ask: t.ansi1, answer: t.accent, done: t.ansi2, run: t.working, auto: t.dim })[tagTone(tag)] ?? t.muted;
+    const notes = (text) => {
+      const entries = noteEntries(text);
+      return v_flex().gap(8)
+        .child(h_flex().gap(6).child(div().text_size(11).font_semibold().text_color(t.dim).child(tx("Notizen").toUpperCase()))
+          .when(entries.length > 1, el => el.child(div().text_size(11).text_color(t.dim).child(String(entries.length)))))
+        .children(entries.map((e, k) => v_flex().gap(2).pl(9).min_w(0).border_l_2().border_color(e.tag ? tone(e.tag) : t.border)
+          .when(Boolean(e.tag), el => el.child(h_flex().gap(6).items_center().text_size(10.5)
+            .child(div().flex_none().font_semibold().text_color(tone(e.tag)).child(e.tag))
+            .when(Boolean(e.actor), r => r.child(div().truncate().font_family(mono).text_color(t.dim).child(e.actor)))))
+          .when(Boolean(e.body), el => el.child(div().text_size(12.5).text_color(t.foreground).min_w(0)
+            .child(TextView.markdown(`md-note-${issue.id}-${k}`, e.body).raw_html(false).selectable(true))))));
     };
     const has = (text) => Boolean((text || "").trim());
 
@@ -1101,7 +1117,7 @@ export default class Beads extends View {
       .when(has(d.description), el => el.child(section(tx("Beschreibung"), d.description, "desc")))
       .when(has(d.acceptance_criteria), el => el.child(section(tx("Akzeptanzkriterien"), d.acceptance_criteria, "ac")))
       .when(has(d.design), el => el.child(section(tx("Design"), d.design, "design")))
-      .when(has(d.notes), el => el.child(section(tx("Notizen"), d.notes, "notes")))
+      .when(has(d.notes), el => el.child(notes(d.notes)))
       .when(Boolean(deps), el => el.child(deps))
       .when((d.dependent_count ?? 0) > 0, el => el.child(div().text_size(11.5).text_color(t.dim).child(tx("{n} hängen hiervon ab", { n: d.dependent_count }))));
   }

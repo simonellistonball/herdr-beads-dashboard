@@ -5,7 +5,8 @@
 // ~/.beads-hub) scoped by the repo:<name> label.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
-import { spaces, panes, focused, exec, theme, run, props, nextCommand, checking } from "herdr";
+import { spaces, panes, focused, exec, theme, run, props, nextCommand, checking, appHome, readTextFile } from "herdr";
+import { beadMarkdown, noteEntries, tagTone } from "./beadtext.js";
 
 const MOD = "beads-kanban";
 const DIR = `mods/${MOD}`;
@@ -75,6 +76,11 @@ const prioColor = (p, t) => [t.ansi1, t.ansi3, t.ansi4, t.dim, t.border][p] ?? t
 const statusColor = (s, t) => ({ open: t.foreground, in_progress: t.working, blocked: t.blocked, deferred: t.dim, closed: t.done, needs_me: t.blocked })[s] ?? t.accent;
 const byPriority = (a, b) => (a.priority ?? 9) - (b.priority ?? 9) || (b.updated_at ?? "").localeCompare(a.updated_at ?? "");
 const byClosed = (a, b) => (b.closed_at ?? b.updated_at ?? "").localeCompare(a.closed_at ?? a.updated_at ?? "");
+const depType = (x) => x.dependency_type ?? x.type ?? "";
+const depId = (x) => x.depends_on_id ?? x.id;
+const when = (iso) => { const ms = Date.parse(iso ?? ""); return ms && ms > 86400000 ? new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : ""; };
+const minutes = (m) => m >= 1440 ? `${+(m / 1440).toFixed(1)}d` : m >= 60 ? `${+(m / 60).toFixed(1)}h` : `${m}m`;
+const toneColor = (tone, t) => ({ ask: t.blocked, answer: t.accent, done: t.done, run: t.working, auto: t.dim })[tone] ?? t.muted;
 
 export default class BeadsKanban extends View {
   init(_props, cx) {
@@ -89,9 +95,13 @@ export default class BeadsKanban extends View {
     this.press = null; this.drag = null; this.hoverCol = null;
     this.boardW = 0; this.cols = [];
     this.filter = "";
+    this.issueUrl = null; // from <app home>/beads.json {"issueUrl": "https://…/{id}"}: a web page per bead
     this.input = InputState.new({ placeholder: "Filter cards…", value: "" });
     this.input.on("change", (_e, cx) => { this.filter = this.input.value().trim().toLowerCase(); cx.notify(); });
     if (checking()) return;
+    readTextFile(`${appHome()}/beads.json`).then((text) => {
+      try { const u = JSON.parse(text ?? "{}").issueUrl; if (typeof u === "string" && /^https?:\/\/[^/]+/.test(u)) { this.issueUrl = u; cx.notify(); } } catch {}
+    }, () => {});
     cx.timer.every(TICK, (cx) => this.tick(cx));
     this.tick(cx);
     cx.spawn(async (cx) => {
@@ -193,9 +203,13 @@ export default class BeadsKanban extends View {
     this.detail.set(id, { ...(d ?? {}), busy: true, at: Date.now() });
     cx.spawn(async (cx) => {
       try {
-        const r = await this.bd(["--readonly", "show", id, "--json"], this.root.on);
-        if (r.code !== 0) throw new Error(firstLine(r.stderr) || firstLine(r.stdout));
-        const j = parseJson(r.stdout);
+        // Dependencies and dependents as id/title/status only, plus comments: everything the
+        // detail shows in one call, small even for an epic with dozens of children.
+        const r = await this.bd(["--readonly", "show", id, "--json", "--brief-deps", "--include-dependents", "--include-comments"], this.root.on);
+        // A bd too old for those flags: the plain show still has the text and dependencies.
+        const ok = r.code === 0 ? r : await this.bd(["--readonly", "show", id, "--json"], this.root.on);
+        if (ok.code !== 0) throw new Error(firstLine(ok.stderr) || firstLine(ok.stdout));
+        const j = parseJson(ok.stdout);
         this.detail.set(id, { data: Array.isArray(j) ? j[0] : j, at: Date.now() });
       } catch (e) {
         this.detail.set(id, { error: firstLine(String(e?.message ?? e)), at: Date.now() });
@@ -382,52 +396,155 @@ export default class BeadsKanban extends View {
       .child(label);
   }
 
+  // Opens another bead in the detail (a parent, child, blocker): it needn't be on the board.
+  openBead(id, cx) { this.open = id; this.loadDetail(id, cx); cx.notify(); }
+
+  // A heading over a detail section, with an optional count or note after it.
+  heading(t, title, note = null) {
+    return h_flex().gap(6).items_center()
+      .child(div().text_size(11).font_semibold().text_color(t.dim).child(title.toUpperCase()))
+      .when(note != null && note !== "", (el) => el.child(div().text_size(11).text_color(t.dim).child(String(note))));
+  }
+
+  // Bead text as markdown, one paragraph per line (see beadtext.js). Raw HTML off: a
+  // "<approver email>" placeholder in a note is text.
+  mdView(id, text, size = 12.5) {
+    const body = beadMarkdown(text.length > 20000 ? `${text.slice(0, 20000)} …` : text);
+    return div().text_size(size).min_w(0).child(TextView.markdown(id, body).raw_html(false).selectable(true));
+  }
+
+  mdSection(t, key, title, text, issueId) {
+    if (!(text ?? "").trim()) return null;
+    return v_flex().gap(6).child(this.heading(t, title)).child(this.mdView(`bk-md-${key}-${issueId}`, text));
+  }
+
+  // Notes as entries, one per appended line: the tag ("AUTO", "RAN", "QUESTION") as a
+  // coloured lead-in with the actor after it, the rest as its own paragraph(s), and a rule
+  // down the side in the tag's colour so a question or an answer stands out of the log.
+  notesSection(t, issueId, text) {
+    if (!(text ?? "").trim()) return null;
+    const entries = noteEntries(text);
+    return v_flex().gap(8)
+      .child(this.heading(t, "Notes", entries.length > 1 ? `${entries.length} entries` : null))
+      .children(entries.map((e, k) => {
+        const tone = tagTone(e.tag), color = toneColor(tone, t);
+        return v_flex().gap(2).pl(9).min_w(0).border_l_2().border_color(e.tag ? color : t.border)
+          .when(Boolean(e.tag), (el) => el.child(h_flex().gap(6).items_center().text_size(10.5)
+            .child(div().flex_none().font_semibold().text_color(color).child(e.tag))
+            .when(Boolean(e.actor), (r) => r.child(div().truncate().font_family("JetBrains Mono").text_color(t.dim).child(e.actor)))))
+          .when(Boolean(e.body), (el) => el.child(this.mdView(`bk-note-${issueId}-${k}`, e.body, 12.5)));
+      }));
+  }
+
+  // A bead in a list (parent, child, blocker): status glyph, id, title; click opens it here.
+  beadRow(t, key, x, note = null) {
+    const id = depId(x), onBoard = this.issues?.find((i) => i.id === id), status = onBoard?.status ?? x.status;
+    return h_flex().id(`bk-${key}-${id}`).gap(6).min_w(0).h(22).px(4).rounded(4).items_center().text_size(12).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip(`${id}\n${onBoard?.title ?? x.title ?? ""}`)
+      .on_click((_e, cx) => this.openBead(id, cx))
+      .child(div().flex_none().text_color(statusColor(status, t)).child(GLYPH[status] ?? "◇"))
+      .child(div().flex_none().font_family("JetBrains Mono").text_size(11).text_color(t.muted).child(id))
+      .child(div().flex_1().min_w(0).truncate().text_color(status === "closed" ? t.muted : t.foreground).child(onBoard?.title ?? x.title ?? ""))
+      .when(Boolean(note), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(note)));
+  }
+
+  beadList(t, key, title, rows, note = null, rowNote = null) {
+    if (!rows.length) return null;
+    return v_flex().gap(2).child(this.heading(t, title, note ?? rows.length))
+      .children(rows.map((x) => this.beadRow(t, key, x, rowNote?.(x))));
+  }
+
+  // Closed / in progress / the rest, as one bar.
+  progress(t, rows) {
+    const total = rows.length, done = rows.filter((x) => x.status === "closed").length;
+    const going = rows.filter((x) => x.status === "in_progress").length, W = 160;
+    return h_flex().gap(8).items_center()
+      .child(h_flex().w(W).h(6).flex_none().rounded(3).overflow_hidden().bg(t.raised)
+        .child(div().h_full().w(Math.round((W * done) / total)).bg(t.done))
+        .child(div().h_full().w(Math.round((W * going) / total)).bg(t.working)))
+      .child(div().text_size(11.5).text_color(t.muted).child(`${done}/${total} closed${going ? ` · ${going} in progress` : ""}`));
+  }
+
   detailPanel(t, cx) {
-    const issue = this.issues?.find((i) => i.id === this.open);
-    if (!issue) return div();
-    const d = this.detail.get(issue.id), full = d?.data ?? issue;
-    const md = (key, title, text) => text ? v_flex().gap(4)
-      .child(div().text_size(11).font_medium().text_color(t.muted).child(title))
-      .child(div().text_size(12.5).child(TextView.markdown(`bk-md-${key}-${issue.id}`, text.length > 20000 ? `${text.slice(0, 20000)} …` : text))) : null;
-    const deps = (full.dependencies ?? []).filter((x) => (x.dependency_type ?? x.type) === "blocks");
-    const moves = this.cols.filter((s) => s !== issue.status);
+    const d = this.detail.get(this.open), onBoard = this.issues?.find((i) => i.id === this.open);
+    const issue = onBoard ?? d?.data;
+    if (!issue) {
+      return v_flex().id("bk-detail").w(DETAIL_W).flex_none().h_full().p(14).gap(8).border_l_1().border_color(t.border).bg(t.surface)
+        .child(div().font_family("JetBrains Mono").text_size(12).text_color(t.muted).child(this.open))
+        .child(div().text_size(12).text_color(d?.error ? t.blocked : t.muted).child(d?.error ?? "Loading…"));
+    }
+    const full = d?.data ?? issue;
+    const deps = full.dependencies ?? [], dependents = full.dependents ?? [];
+    const parent = deps.find((x) => depType(x) === "parent-child") ?? (full.parent ? { id: full.parent } : null);
+    const children = dependents.filter((x) => depType(x) === "parent-child")
+      .sort((a, b) => Number(a.status === "closed") - Number(b.status === "closed") || byPriority(a, b));
+    const blockedBy = deps.filter((x) => depType(x) === "blocks");
+    const unblocks = dependents.filter((x) => depType(x) === "blocks");
+    const related = [...deps.filter((x) => !["blocks", "parent-child"].includes(depType(x))).map((x) => ({ ...x, dir: "→" })),
+      ...dependents.filter((x) => !["blocks", "parent-child"].includes(depType(x))).map((x) => ({ ...x, dir: "←" }))];
+    const comments = full.comments ?? [];
+    const labels = (full.labels ?? []).filter((l) => !l.startsWith("repo:") || hubArgs(this.root?.hub)[0] !== "--label");
+    const moves = onBoard ? this.cols.filter((s) => s !== issue.status) : [];
+    const url = this.issueUrl ? this.issueUrl.replace("{id}", encodeURIComponent(issue.id)) : null;
+    const fact = (k, v) => v ? h_flex().gap(10).min_h(20).items_center().min_w(0)
+      .child(div().w(84).flex_none().text_size(11.5).text_color(t.dim).child(k))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).child(v)) : null;
+    const facts = [
+      fact("Owner", full.owner),
+      fact("Created", full.created_at && `${when(full.created_at)}${full.created_by ? ` · ${full.created_by}` : ""}`),
+      fact("Started", when(full.started_at)),
+      fact("Closed", when(full.closed_at)),
+      fact("Due", when(full.due_at)),
+      fact("Deferred to", when(full.defer_until)),
+      fact("Estimate", full.estimated_minutes ? minutes(full.estimated_minutes) : null),
+      fact("External", full.external_ref),
+    ].filter(Boolean);
+
     return v_flex().id("bk-detail").w(DETAIL_W).flex_none().h_full().border_l_1().border_color(t.border).bg(t.surface)
-      .child(h_flex().h(40).flex_none().px(14).gap(8).items_center().border_b_1().border_color(t.border)
+      .child(h_flex().h(40).flex_none().px(14).gap(10).items_center().border_b_1().border_color(t.border)
         .child(div().font_family("JetBrains Mono").text_size(12).text_color(t.muted).child(issue.id))
         .child(div().flex_1())
+        .when(Boolean(url), (el) => el.child(div().id("bk-web").cursor_pointer().text_size(12).text_color(t.muted).hover((s) => s.text_color(t.foreground))
+          .tooltip(url).on_click((_e, cx) => cx.open_url(url)).child(`${url.replace(/^https?:\/\/([^/.:]+).*$/, "$1")} ↗`)))
         .child(div().id("bk-copy").cursor_pointer().text_size(12).text_color(t.muted).hover((s) => s.text_color(t.foreground))
           .tooltip("Copy id").on_click((_e, cx) => { cx.write_to_clipboard(issue.id); this.note = { text: `Copied ${issue.id}`, at: Date.now() }; cx.notify(); })
           .child("copy"))
         .child(div().id("bk-close").cursor_pointer().text_color(t.muted).hover((s) => s.text_color(t.foreground))
           .on_click((_e, cx) => { this.open = null; cx.notify(); }).child("✕")))
-      .child(v_flex().id("bk-detail-body").flex_1().min_h(0).p(14).gap(14).overflow_y_scrollbar()
+      .child(v_flex().id("bk-detail-body").flex_1().min_h(0).p(14).gap(16).overflow_y_scrollbar()
+        .when(Boolean(parent), (el) => el.child(this.beadRow(t, "parent", parent, "parent")))
         .child(div().text_size(15).font_semibold().whitespace_normal().child(issue.title ?? ""))
         .child(h_flex().gap(8).flex_wrap().text_size(12).text_color(t.muted)
           .child(div().text_color(statusColor(issue.status, t)).child(`${GLYPH[issue.status] ?? "◇"} ${LABEL[issue.status] ?? issue.status}`))
           .child(div().text_color(prioColor(issue.priority, t)).child(`P${issue.priority ?? "?"}`))
           .child(div().child(issue.issue_type ?? ""))
           .when(Boolean(full.assignee), (el) => el.child(div().child(`@${full.assignee}`)))
-          .child(div().child(`updated ${age(issue.updated_at)} ago`)))
-        .child(v_flex().gap(6)
-          .child(div().text_size(11).font_medium().text_color(t.muted).child("Move to"))
+          .child(div().child(`updated ${age(full.updated_at ?? issue.updated_at)} ago`)))
+        .when(labels.length > 0, (el) => el.child(h_flex().gap(4).flex_wrap()
+          .children(labels.map((l) => div().px(5).rounded(3).text_size(10.5).bg(t.raised).text_color(t.muted).child(l)))))
+        .when(moves.length > 0, (el) => el.child(v_flex().gap(6)
+          .child(this.heading(t, "Move to"))
           .child(h_flex().gap(6).flex_wrap().children(moves.map((s) =>
-            this.button(t, `bk-mv-${s}`, LABEL[s] ?? s, (cx) => this.move(issue, s, cx), s === "closed" || (issue.status === "open" && s === "in_progress"))))))
+            this.button(t, `bk-mv-${s}`, LABEL[s] ?? s, (cx) => this.move(issue, s, cx), s === "closed" || (issue.status === "open" && s === "in_progress")))))))
         .when(Boolean(d?.busy && !d?.data), (el) => el.child(div().text_size(12).text_color(t.muted).child("Loading details…")))
         .when(Boolean(d?.error), (el) => el.child(div().text_size(12).text_color(t.blocked).child(d.error)))
-        .child(md("desc", "Description", full.description) ?? div())
-        .child(md("design", "Design", full.design) ?? div())
-        .child(md("acc", "Acceptance", full.acceptance_criteria) ?? div())
-        .child(md("notes", "Notes", full.notes) ?? div())
-        .when(issue.status === "closed" && Boolean(full.close_reason), (el) => el.child(md("reason", "Close reason", full.close_reason)))
-        .when(deps.length > 0, (el) => el.child(v_flex().gap(4)
-          .child(div().text_size(11).font_medium().text_color(t.muted).child("Blocked by"))
-          .children(deps.map((x) => {
-            const other = this.issues.find((i) => i.id === (x.depends_on_id ?? x.id)) ?? x;
-            return h_flex().id(`bk-dep-${other.id}`).gap(6).text_size(12).cursor_pointer().hover((s) => s.text_color(t.accent))
-              .on_click((_e, cx) => { this.open = other.id; this.loadDetail(other.id, cx); cx.notify(); })
-              .child(div().text_color(statusColor(other.status, t)).child(GLYPH[other.status] ?? "◇"))
-              .child(div().font_family("JetBrains Mono").text_color(t.muted).flex_none().child(other.id))
-              .child(div().truncate().child(other.title ?? ""));
-          })))));
+        .when(facts.length > 0, (el) => el.child(v_flex().gap(0).children(facts)))
+        .when(issue.status === "closed" && Boolean(full.close_reason), (el) => el.child(this.mdSection(t, "reason", "Close reason", full.close_reason, issue.id)))
+        .when(children.length > 0, (el) => el.child(v_flex().gap(4)
+          .child(this.heading(t, "Children", children.length)).child(this.progress(t, children))
+          .children(children.slice(0, 60).map((x) => this.beadRow(t, "kid", x)))
+          .when(children.length > 60, (c) => c.child(div().text_size(11.5).text_color(t.dim).child(`… ${children.length - 60} more`)))))
+        .child(this.beadList(t, "dep", "Blocked by", blockedBy, blockedBy.filter((x) => x.status !== "closed").length ? `${blockedBy.filter((x) => x.status !== "closed").length} open of ${blockedBy.length}` : blockedBy.length) ?? div())
+        .child(this.beadList(t, "unb", "Unblocks", unblocks) ?? div())
+        .child(this.mdSection(t, "desc", "Description", full.description, issue.id) ?? div())
+        .child(this.mdSection(t, "design", "Design", full.design, issue.id) ?? div())
+        .child(this.mdSection(t, "acc", "Acceptance", full.acceptance_criteria, issue.id) ?? div())
+        .child(this.notesSection(t, issue.id, full.notes) ?? div())
+        .when(comments.length > 0, (el) => el.child(v_flex().gap(8).child(this.heading(t, "Comments", comments.length))
+          .children(comments.map((c, k) => v_flex().gap(2).pl(9).border_l_2().border_color(t.border)
+            .child(div().text_size(10.5).text_color(t.dim).child(`${c.author ?? "?"} · ${when(c.created_at)}`))
+            .child(this.mdView(`bk-cm-${issue.id}-${k}`, c.text ?? "", 12.5))))))
+        .child(this.beadList(t, "rel", "Related", related, null, (x) => `${x.dir} ${depType(x).replace(/-/g, " ")}`) ?? div()));
   }
 }
