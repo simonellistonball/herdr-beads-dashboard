@@ -31,6 +31,13 @@ const BD_FIND = [
   'exit 0',
 ].join("\n");
 
+const QM_FIND = BD_FIND.replace(/\bbd\b/g, "quartermaster");
+
+// What quartermaster can do for a bead in this status: start a worker on an open one, or
+// bring back the exited worker of one already under way (its worktree and conversation).
+const QM_ACTION = { open: "dispatch", blocked: "dispatch", deferred: "dispatch",
+  in_progress: "resume", needs_me: "resume", hooked: "resume" };
+
 // Same walk as beads-dashboard: B = beads workspace, G = git root, H/R = shared hub and repo label.
 const RESOLVE = [
   'ok() { [ -f "$1/.beads/metadata.json" ] || [ -f "$1/.beads/config.yaml" ]; }',
@@ -91,6 +98,7 @@ export default class BeadsKanban extends View {
     this.root = null; this.rootAt = 0; this.rootKey = null;
     this.issues = null; this.at = 0; this.error = null; this.loading = false;
     this.bdBin = undefined; this.queue = null;
+    this.qmBin = new Map(); this.qmBusy = null; // quartermaster per machine (null: none there)
     this.open = null; this.detail = new Map(); this.note = null;
     this.press = null; this.drag = null; this.hoverCol = null;
     this.boardW = 0; this.cols = [];
@@ -159,7 +167,49 @@ export default class BeadsKanban extends View {
     if (key !== this.rootKey || Date.now() - this.rootAt > ROOT_STALE || Date.now() - this.at > STALE) this.load(cx);
   }
 
-  reload(cx) { this.at = 0; this.rootAt = 0; this.detail.clear(); this.bdBin = undefined; this.load(cx); }
+  reload(cx) { this.at = 0; this.rootAt = 0; this.detail.clear(); this.bdBin = undefined; this.qmBin.clear(); this.load(cx); }
+
+  // Finds quartermaster on the board's machine once; the button only shows where it exists.
+  findQm(on, cx) {
+    const key = on ?? "";
+    if (this.qmBin.has(key)) return this.qmBin.get(key);
+    this.qmBin.set(key, undefined);
+    cx.spawn(async (cx) => {
+      try {
+        const out = (await exec("sh", ["-c", QM_FIND], { on })).stdout.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("/"));
+        this.qmBin.set(key, out.length ? out[out.length - 1] : null);
+      } catch { this.qmBin.set(key, null); }
+      cx.notify();
+    });
+    return undefined;
+  }
+
+  // Start (dispatch) or resume the bead's worker in quartermaster, as the operator's go-ahead
+  // ("human" is always an operator alias). resume continues the last conversation in the
+  // bead's worktree; when there is nothing to resume (no worktree yet, a bare claim) it
+  // dispatches instead, and dispatch only reports a worker that is already running.
+  quartermaster(issue, verb, cx) {
+    const on = this.root?.on ?? null, bin = this.qmBin.get(on ?? "");
+    if (!bin || this.qmBusy) return;
+    this.qmBusy = issue.id;
+    this.note = { text: `quartermaster ${verb} ${issue.id}…`, at: Date.now() };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const run = (v) => exec(bin, [v, issue.id, "--by", "human"], { cwd: this.root?.beads ?? undefined, on, timeout: 180000 });
+      try {
+        let r = await run(verb), out = `${r.stdout}\n${r.stderr}`;
+        if (verb === "resume" && /nothing to resume/.test(out)) { r = await run("dispatch"); out = `${r.stdout}\n${r.stderr}`; }
+        if (r.code !== 0) throw new Error(firstLine(r.stderr) || firstLine(r.stdout) || `quartermaster exited ${r.code}`);
+        this.note = { text: firstLine(r.stdout) || `${issue.id}: done`, at: Date.now() };
+      } catch (e) {
+        this.note = { text: `quartermaster: ${firstLine(String(e?.message ?? e))}`, error: true, at: Date.now() };
+      } finally {
+        this.qmBusy = null; this.detail.delete(issue.id); this.at = 0; this.load(cx);
+        if (this.open === issue.id) this.loadDetail(issue.id, cx);
+        cx.notify();
+      }
+    });
+  }
 
   load(cx) {
     if (this.loading) return;
@@ -198,6 +248,7 @@ export default class BeadsKanban extends View {
   }
 
   loadDetail(id, cx) {
+    if (this.root) this.findQm(this.root.on, cx);
     const d = this.detail.get(id);
     if (d && (d.busy || Date.now() - d.at < STALE)) return;
     this.detail.set(id, { ...(d ?? {}), busy: true, at: Date.now() });
@@ -486,6 +537,7 @@ export default class BeadsKanban extends View {
     const comments = full.comments ?? [];
     const labels = (full.labels ?? []).filter((l) => !l.startsWith("repo:") || hubArgs(this.root?.hub)[0] !== "--label");
     const moves = onBoard ? this.cols.filter((s) => s !== issue.status) : [];
+    const qmVerb = QM_ACTION[issue.status] && this.root?.beads && this.qmBin.get(this.root.on ?? "") ? QM_ACTION[issue.status] : null;
     const url = this.issueUrl ? this.issueUrl.replace("{id}", encodeURIComponent(issue.id)) : null;
     const fact = (k, v) => v ? h_flex().gap(10).min_h(20).items_center().min_w(0)
       .child(div().w(84).flex_none().text_size(11.5).text_color(t.dim).child(k))
@@ -521,6 +573,11 @@ export default class BeadsKanban extends View {
           .child(div().child(issue.issue_type ?? ""))
           .when(Boolean(full.assignee), (el) => el.child(div().child(`@${full.assignee}`)))
           .child(div().child(`updated ${age(full.updated_at ?? issue.updated_at)} ago`)))
+        .when(Boolean(qmVerb), (el) => el.child(h_flex().gap(8).items_center()
+          .child(this.button(t, "bk-qm", this.qmBusy === issue.id ? "Working…" : qmVerb === "resume" ? "Resume in quartermaster" : "Start in quartermaster",
+            (cx) => this.quartermaster(issue, qmVerb, cx), true))
+          .child(div().text_size(11).text_color(t.dim).truncate()
+            .child(qmVerb === "resume" ? "continues its worker, or starts one" : "a worker in its own worktree"))))
         .when(labels.length > 0, (el) => el.child(h_flex().gap(4).flex_wrap()
           .children(labels.map((l) => div().px(5).rounded(3).text_size(10.5).bg(t.raised).text_color(t.muted).child(l)))))
         .when(moves.length > 0, (el) => el.child(v_flex().gap(6)

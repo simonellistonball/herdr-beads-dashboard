@@ -57,6 +57,13 @@ links (discovered-from, related), description, design, acceptance, notes and com
 Linked beads open in the same pane, on the board or not. One `bd show --brief-deps
 --include-dependents --include-comments` per bead (plain `bd show` on an older bd).
 
+Where the board's machine has [quartermaster](https://github.com/travisjeffery/herdr-quartermaster),
+the detail has a button for it: **Start in quartermaster** (`quartermaster dispatch <id>
+--by human`) on an open, blocked or deferred bead, **Resume in quartermaster**
+(`quartermaster resume <id> --by human`, which continues the worker's last conversation
+in its worktree, falling back to dispatch when there is nothing to resume) on one in
+progress or waiting on you. A bead that already has a running worker is only reported.
+
 For a link from the detail to a web page per bead (devhub, say), put
 `{"issueUrl": "https://host/beads/{id}"}` in `~/.config/herdr-app/beads.json`.
 
