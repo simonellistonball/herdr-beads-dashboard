@@ -4,7 +4,7 @@
 // Everything goes through the bd CLI on the pane's machine (this one, WSL, ssh), one call
 // at a time, cached per repo and data set; stale data stays on screen.
 import { View, div, svg, PathBuilder, Background } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextView, ScrollHandle, h_resizable, resizable_panel, HoverCard, Progress, ProgressTrack, ProgressIndicator,
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView, ScrollHandle, h_resizable, resizable_panel, HoverCard, Progress, ProgressTrack, ProgressIndicator,
   v_virtual_list, VirtualListScrollHandle, Scrollbar, ToggleGroup, Toggle } from "gpui-base";
 import { spaces, panes, focused, exec, theme, settings, layout, run, nextCommand, props, readTextFile, home } from "herdr";
 import { beadMarkdown, noteEntries, tagTone } from "./beadtext.js";
@@ -22,6 +22,11 @@ const BD_FIND = [
 // On Windows: what `where` doesn't find, these may hold.
 const BD_WIN = ["go\\bin\\bd.exe", ".local\\bin\\bd.exe", "AppData\\Local\\Programs\\bd\\bd.exe", "scoop\\shims\\bd.exe"];
 const NO_BD = "NO_BD";
+// bd on this computer runs through the person's interactive shell, which exports the
+// BEADS_* settings (Dolt server, password from the keychain) the app's own environment
+// lacks when Herdr wasn't started from a terminal. zsh and bash only; anything else runs bd as is.
+const VIA_SHELL = ["-c", 's=${SHELL:-/bin/zsh}; case "$s" in */zsh|*/bash) exec "$s" -ic \'exec "$0" "$@"\' "$0" "$@";; *) exec "$0" "$@";; esac'];
+
 
 // Language: German where the system is, English elsewhere (props.lang or beads-dashboard.lang:de|en|auto override).
 // The German text is the key; EN holds the English for each.
@@ -32,6 +37,11 @@ const EN = {
   "In Arbeit": "In progress", "Blockiert": "Blocked", "Zurückgestellt": "Deferred", "Geschlossen": "Closed",
   "Status": "Status", "Priorität": "Priority", "Person": "Person", "Typ": "Type", "Label": "Label", "Keine": "None", "Eltern": "Parent",
   "bd lieferte kein JSON": "bd returned no JSON", "gerade": "just now", "vor {n} min": "{n} min ago", "vor {n} h": "{n} h ago", "vor {n} T": "{n} d ago",
+  "Kommentar": "Comment", "Notiz": "Note", "Kommentieren": "Comment", "Notiz hinzufügen": "Add note", "Speichert…": "Posting…",
+  "Kommentar hinzufügen…": "Add a comment…", "Kommentare": "Comments", "kommt zu den Kommentaren": "adds to Comments", "kommt zu den Notizen": "appends to Notes",
+  "bd comments add: ein datierter Kommentar mit deinem Namen": "bd comments add: a dated comment with your name",
+  "bd update --append-notes: eine Zeile in den Notizen": "bd update --append-notes: a line added to the bead's notes",
+  "{id} kommentiert": "Commented on {id}", "Notiz zu {id} hinzugefügt": "Note added to {id}",
   "Filtern…": "Filter…", "bd endete mit {n}": "bd exited with {n}", "gestartet": "started", "wieder geöffnet": "reopened",
   "{id} kopiert": "{id} copied", "{id} ins Terminal eingefügt": "{id} pasted into the terminal",
   "Keine Treffer für „{q}“": "No matches for “{q}”", " mit den Schnellfiltern": " with the quick filters", "Keine Treffer für die Schnellfilter": "No matches for the quick filters",
@@ -215,7 +225,19 @@ const hubName = (hub) => hub === "*" ? "hub" : hub?.includes(",") ? `${hub.split
 
 // A beads root's identity in caches: a shared hub is one list per repo label.
 const scopeOf = (root) => root?.hub ? `${root.beads}#${root.hub}` : root?.beads;
-const firstLine = (text) => (text || "").split("\n").map(l => l.trim()).find(Boolean)?.replace(/^Error:\s*/, "") ?? "";
+// bd's first real message: a "Warning: …" and its indented lines (a deprecated setting, say)
+// come before the error itself, and would otherwise be all that shows.
+function firstLine(text) {
+  const lines = (text || "").split("\n"), keep = [];
+  let warn = false;
+  for (const l of lines) {
+    if (/^\s*Warning:/i.test(l)) { warn = true; continue; }
+    if (warn && /^\s+\S/.test(l)) continue;
+    warn = false; keep.push(l);
+  }
+  const pick = (ls) => ls.map((l) => l.trim()).find(Boolean)?.replace(/^Error:\s*/, "") ?? "";
+  return pick(keep) || pick(lines);
+}
 function parseJson(stdout) {
   const i = stdout.search(/[[{]/);
   if (i < 0) throw new Error(firstLine(stdout) || tx("bd lieferte kein JSON"));
@@ -358,6 +380,8 @@ export default class Beads extends View {
     this.langFixed = pick === "de" || pick === "en";
     lang = this.langFixed ? pick : localStorage.getItem("lang.auto") === "de" ? "de" : "en";
     this.makeInput();
+    this.composeMode = "comment"; this.posting = null; this.composing = false;
+    this.makeComposer();
     if (!this.langFixed) this.detectLang(cx);
     cx.timer.every(TICK, (cx) => this.tick(cx));
     // keys.json can bind "beads-dashboard.<command>" (shown copies only).
@@ -372,9 +396,84 @@ export default class Beads extends View {
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
   }
 
+  // The comment / note field under a bead's detail (again with the language, keeping the draft).
+  makeComposer() {
+    const draft = this.composer?.value() ?? "";
+    this.composer?.release();
+    this.composer = TextareaState.new({ placeholder: tx("Kommentar hinzufügen…"), value: draft, rows: 3 });
+    this.composer.set_auto_grow(3, 10);
+    this.composer.on("focus", (_e, cx) => { this.composing = true; cx.notify(); });
+    this.composer.on("blur", (_e, cx) => { this.composing = false; cx.notify(); });
+    this.composer.on("submit", (_e, cx) => { if (this.open) this.post(this.open, cx); });
+  }
+
+  // Adds a comment (bd comments add) or a line to the notes (bd update --append-notes); the
+  // draft stays if bd refuses. "--" / "--flag=value": a draft starting with "-" is text.
+  post(id, cx) {
+    const w = this.wanted(), text = this.composer.value().trim();
+    if (!text || this.posting || !w.root?.beads) return;
+    const on = w.loc.on, root = w.root.beads, repo = `${on}|${scopeOf(w.root)}`, mode = this.composeMode;
+    const args = mode === "note" ? ["update", id, `--append-notes=${text}`] : ["comments", "add", id, "--", text];
+    this.posting = id;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await this.bd(args, root, on);
+        if (r.code !== 0) throw new Error(firstLine(r.stderr) || firstLine(r.stdout) || tx("bd endete mit {n}", { n: r.code }));
+        this.composer.set_value("");
+        this.note = { text: tx(mode === "note" ? "Notiz zu {id} hinzugefügt" : "{id} kommentiert", { id }), error: false, at: Date.now(), repo };
+      } catch (e) { this.note = { text: `${id}: ${e?.noBd ? tx("bd nicht gefunden") : firstLine(String(e?.message ?? e))}`, error: true, at: Date.now(), repo }; }
+      finally {
+        for (const [k, v] of this.details) if (k.startsWith(`${repo}|`)) v.at = 0;
+        for (const [k, v] of this.lists) if (k.startsWith(`${repo}|`)) v.at = 0;
+        this.posting = null;
+        this.refresh(cx);
+        if (this.open === id) this.ensureDetail(id, cx);
+        cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  composerBox(issue, t) {
+    const mode = this.composeMode, busy = this.posting === issue.id;
+    const tab = (m, label, tip) => div().id(`compose-${m}-${issue.id}`).px(8).py(2).rounded(5).cursor_pointer().text_size(11.5)
+      .when(mode === m, el => el.bg(t.raised).text_color(t.foreground))
+      .when(mode !== m, el => el.text_color(t.muted).hover(s => s.text_color(t.foreground)))
+      .tooltip(tip)
+      .on_click((_e, cx) => { cx.stop_propagation(); this.composeMode = m; cx.notify(); })
+      .child(label);
+    return v_flex().gap(6).pt(4)
+      .child(h_flex().gap(4).items_center()
+        .child(tab("comment", tx("Kommentar"), tx("bd comments add: ein datierter Kommentar mit deinem Namen")))
+        .child(tab("note", tx("Notiz"), tx("bd update --append-notes: eine Zeile in den Notizen")))
+        .child(div().flex_1())
+        .child(div().text_size(11).text_color(t.dim).child(tx(mode === "note" ? "kommt zu den Notizen" : "kommt zu den Kommentaren"))))
+      .child(div().id(`compose-box-${issue.id}`).w_full().px(8).py(6).rounded(6).border_1().border_color(this.composing ? t.accent : t.input).bg(t.background).cursor_text()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(Textarea.new(this.composer).w_full().text_size(12.5).text_color(t.foreground)))
+      .child(h_flex().gap(8).items_center()
+        .child(div().flex_1().text_size(11).text_color(t.dim).child("markdown"))
+        .child(this.button(`compose-post-${issue.id}`, busy ? tx("Speichert…") : tx(mode === "note" ? "Notiz hinzufügen" : "Kommentieren"), t,
+          cx => this.post(issue.id, cx), { primary: true, disabled: busy })));
+  }
+
+  // A bead's comments (bd show --include-comments), oldest first.
+  commentList(issue, d, t) {
+    const list = d.comments ?? [];
+    if (!list.length) return null;
+    return v_flex().gap(8)
+      .child(h_flex().gap(6).child(div().text_size(11).font_semibold().text_color(t.dim).child(tx("Kommentare").toUpperCase()))
+        .child(div().text_size(11).text_color(t.dim).child(String(list.length))))
+      .children(list.map((c, k) => v_flex().gap(2).pl(9).min_w(0).border_l_2().border_color(t.border)
+        .child(div().text_size(10.5).text_color(t.dim).child(`${c.author ?? "?"} · ${ago(c.created_at)}`))
+        .child(div().text_size(12.5).text_color(t.foreground).min_w(0)
+          .child(TextView.markdown(`md-cm-${issue.id}-${k}`, beadMarkdown(c.text ?? "")).raw_html(false).selectable(true)))));
+  }
+
   setLang(next, cx) {
     if (next === lang) return;
     lang = next;
+    this.makeComposer();
     this.makeInput();
     cx.notify();
   }
@@ -499,7 +598,7 @@ export default class Beads extends View {
     } else {
       try {
         const out = (await exec("sh", ["-c", BD_FIND], { on })).stdout.split("\n").map(l => l.trim()).filter(l => l.startsWith("/"));
-        if (out.length) found = { cmd: out[out.length - 1], pre: [] };
+        if (out.length) found = on ? { cmd: out[out.length - 1], pre: [] } : { cmd: "/bin/sh", pre: [...VIA_SHELL, out[out.length - 1]] };
       } catch {}
     }
     put(this.bdBin, key, found ?? { missing: true, at: Date.now() }, 20);
@@ -669,7 +768,9 @@ export default class Beads extends View {
     cx.spawn(async (cx) => {
       const started = Date.now();
       try {
-        const r = await this.bd(["--readonly", "show", id, "--json"], cwd, on);
+        // With its comments; a bd too old for the flag gets the plain show.
+        let r = await this.bd(["--readonly", "show", id, "--json", "--include-comments"], cwd, on);
+        if (r.code !== 0) r = await this.bd(["--readonly", "show", id, "--json"], cwd, on);
         if (r.code !== 0) throw new Error(firstLine(r.stderr));
         const d = parseJson(r.stdout);
         put(this.details, key, { data: Array.isArray(d) ? d[0] : d, at: started }, 50);
@@ -1018,7 +1119,9 @@ export default class Beads extends View {
         .child(TextView.markdown(`md-${issue.id}`, beadMarkdown(text.length > 3000 ? text.slice(0, 3000) + " …" : text)).raw_html(false))))
       .when(Boolean(deps), el => el.child(deps))
       .when((d.dependent_count ?? 0) > 0, el => el.child(div().text_size(11).text_color(t.dim).child(tx("{n} hängen hiervon ab", { n: d.dependent_count }))))
-      .child(this.actionButtons(issue, t).pt(2));
+      .child(this.actionButtons(issue, t).pt(2))
+      .when((d.comments ?? []).length > 0, el => el.child(this.commentList(issue, d, t)))
+      .child(this.composerBox(issue, t));
   }
 
   // ---- detail pane (wide) ----
@@ -1119,7 +1222,9 @@ export default class Beads extends View {
       .when(has(d.design), el => el.child(section(tx("Design"), d.design, "design")))
       .when(has(d.notes), el => el.child(notes(d.notes)))
       .when(Boolean(deps), el => el.child(deps))
-      .when((d.dependent_count ?? 0) > 0, el => el.child(div().text_size(11.5).text_color(t.dim).child(tx("{n} hängen hiervon ab", { n: d.dependent_count }))));
+      .when((d.dependent_count ?? 0) > 0, el => el.child(div().text_size(11.5).text_color(t.dim).child(tx("{n} hängen hiervon ab", { n: d.dependent_count }))))
+      .when((d.comments ?? []).length > 0, el => el.child(this.commentList(issue, d, t)))
+      .child(this.composerBox(issue, t));
   }
 
   // Whole-panel states (no bd, no repo, no beads): centred, with the icon.
@@ -2049,6 +2154,10 @@ export default class Beads extends View {
       .text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_size_change((size, cx) => { const was = this.size?.width ?? 0; this.size = size; if ((was < 820) !== (size.width < 820)) cx.notify(); })
       .on_key_down((e, cx) => {
+        if (this.composing) {
+          if (e.key === "escape") { this.composer.blur(); this.handle.focus(); cx.stop_propagation(); cx.notify(); }
+          return;
+        }
         if (this.typing) {
           if (e.key === "escape") {
             if (this.filter) { this.input.set_value(""); this.filter = ""; this.limit = ROWS; }

@@ -4,7 +4,7 @@
 // beads-dashboard does: the repo's own .beads, else the shared hub (BEADS_DIR or
 // ~/.beads-hub) scoped by the repo:<name> label.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } from "gpui-base";
 import { spaces, panes, focused, exec, theme, run, props, nextCommand, checking, appHome, readTextFile } from "herdr";
 import { beadMarkdown, noteEntries, tagTone } from "./beadtext.js";
 
@@ -31,6 +31,11 @@ const BD_FIND = [
   'exit 0',
 ].join("\n");
 
+// bd on this computer runs through the person's interactive shell, which exports the
+// BEADS_* settings (Dolt server, password from the keychain) the app's own environment
+// lacks when Herdr wasn't started from a terminal. zsh and bash only; anything else runs bd as is.
+const VIA_SHELL = ["-c", 's=${SHELL:-/bin/zsh}; case "$s" in */zsh|*/bash) exec "$s" -ic \'exec "$0" "$@"\' "$0" "$@";; *) exec "$0" "$@";; esac'];
+
 const QM_FIND = BD_FIND.replace(/\bbd\b/g, "quartermaster");
 
 // What quartermaster can do for a bead in this status: start a worker on an open one, or
@@ -56,7 +61,19 @@ const RESOLVE = [
 const hubArgs = (hub) => !hub || hub === "*" ? [] : hub.includes(",") ? ["--label-any", hub.split(",").map((n) => `repo:${n}`).join(",")] : ["--label", `repo:${hub}`];
 const hubName = (hub) => hub === "*" ? "hub" : hub?.includes(",") ? `${hub.split(",").length} repos` : hub;
 
-const firstLine = (text) => (text || "").split("\n").map((l) => l.trim()).find(Boolean)?.replace(/^Error:\s*/, "") ?? "";
+// bd's first real message: a "Warning: …" and its indented lines (a deprecated setting, say)
+// come before the error itself, and would otherwise be all that shows.
+function firstLine(text) {
+  const lines = (text || "").split("\n"), keep = [];
+  let warn = false;
+  for (const l of lines) {
+    if (/^\s*Warning:/i.test(l)) { warn = true; continue; }
+    if (warn && /^\s+\S/.test(l)) continue;
+    warn = false; keep.push(l);
+  }
+  const pick = (ls) => ls.map((l) => l.trim()).find(Boolean)?.replace(/^Error:\s*/, "") ?? "";
+  return pick(keep) || pick(lines);
+}
 function parseJson(stdout) {
   const i = stdout.search(/[[{]/);
   if (i < 0) throw new Error(firstLine(stdout) || "bd returned no JSON");
@@ -106,6 +123,12 @@ export default class BeadsKanban extends View {
     this.issueUrl = null; // from <app home>/beads.json {"issueUrl": "https://…/{id}"}: a web page per bead
     this.input = InputState.new({ placeholder: "Filter cards…", value: "" });
     this.input.on("change", (_e, cx) => { this.filter = this.input.value().trim().toLowerCase(); cx.notify(); });
+    // The composer under the detail: a comment (bd comments add) or a line appended to the
+    // bead's notes (bd update --append-notes), on the bead the detail shows.
+    this.composeMode = "comment"; this.posting = null;
+    this.composer = TextareaState.new({ placeholder: "Add a comment…", rows: 3 });
+    this.composer.set_auto_grow(3, 10);
+    this.composer.on("submit", (_e, cx) => { const id = this.open; if (id) this.post(id, cx); });
     if (checking()) return;
     readTextFile(`${appHome()}/beads.json`).then((text) => {
       try { const u = JSON.parse(text ?? "{}").issueUrl; if (typeof u === "string" && /^https?:\/\/[^/]+/.test(u)) { this.issueUrl = u; cx.notify(); } } catch {}
@@ -152,7 +175,8 @@ export default class BeadsKanban extends View {
       } catch { this.bdBin = null; }
     }
     if (!this.bdBin) throw new Error("bd isn't installed (or not on PATH) on this machine.");
-    return this.serial(() => exec(this.bdBin, args, { cwd: this.root.beads, on, timeout: 60000 }));
+    const [cmd, argv] = on ? [this.bdBin, args] : ["/bin/sh", [...VIA_SHELL, this.bdBin, ...args]];
+    return this.serial(() => exec(cmd, argv, { cwd: this.root.beads, on, timeout: 60000 }));
   }
 
   shownNow() {
@@ -293,6 +317,58 @@ export default class BeadsKanban extends View {
         this.at = 0; this.load(cx); cx.notify();
       }
     });
+  }
+
+  // Adds a comment, or appends to the notes, then rereads the detail. The draft stays on error.
+  post(id, cx) {
+    const text = this.composer.value().trim();
+    if (!text || this.posting || !this.root?.beads) return;
+    const mode = this.composeMode;
+    // "--" / "--flag=value": a draft starting with "-" is text, not an option.
+    const args = mode === "note" ? ["update", id, `--append-notes=${text}`] : ["comments", "add", id, "--", text];
+    this.posting = id;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await this.bd(args, this.root.on);
+        if (r.code !== 0) throw new Error(firstLine(r.stderr) || firstLine(r.stdout) || `bd exited ${r.code}`);
+        this.composer.set_value("");
+        this.note = { text: mode === "note" ? `Note added to ${id}` : `Commented on ${id}`, at: Date.now() };
+      } catch (e) {
+        this.note = { text: `Couldn't ${mode === "note" ? "add the note" : "comment"} on ${id}: ${firstLine(String(e?.message ?? e))}`, error: true, at: Date.now() };
+      } finally {
+        this.posting = null;
+        this.detail.delete(id);
+        if (this.open === id) this.loadDetail(id, cx);
+        this.at = 0; this.load(cx);
+        cx.notify();
+      }
+    });
+  }
+
+  composerBar(t, issue) {
+    const mode = this.composeMode, busy = this.posting === issue.id;
+    const tab = (m, label, tip) => div().id(`bk-mode-${m}`).px(8).py(2).rounded(5).cursor_pointer().text_size(11.5)
+      .when(mode === m, (el) => el.bg(t.raised).text_color(t.foreground))
+      .when(mode !== m, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+      .tooltip(tip)
+      .on_click((_e, cx) => {
+        this.composeMode = m; // the draft stays; only where it goes changes
+        cx.notify();
+      })
+      .child(label);
+    return v_flex().flex_none().p(10).gap(6).border_t_1().border_color(t.border).bg(t.surface)
+      .child(h_flex().gap(4).items_center()
+        .child(tab("comment", "Comment", "bd comments add: a dated comment with your name"))
+        .child(tab("note", "Note", "bd update --append-notes: a line added to the bead's notes"))
+        .child(div().flex_1())
+        .child(div().text_size(11).text_color(t.dim).child(mode === "note" ? "appends to Notes" : "adds to Comments")))
+      .child(div().w_full().px(8).py(6).rounded(6).border_1().border_color(t.input).bg(t.background)
+        .child(Textarea.new(this.composer).w_full().text_size(12.5).text_color(t.foreground)))
+      .child(h_flex().gap(8).items_center()
+        .child(div().flex_1().text_size(11).text_color(t.dim).child("markdown"))
+        .child(this.button(t, "bk-post", busy ? "Posting…" : mode === "note" ? "Add note" : "Comment",
+          (cx) => this.post(issue.id, cx), true)));
   }
 
   columns(issues) {
@@ -602,6 +678,7 @@ export default class BeadsKanban extends View {
           .children(comments.map((c, k) => v_flex().gap(2).pl(9).border_l_2().border_color(t.border)
             .child(div().text_size(10.5).text_color(t.dim).child(`${c.author ?? "?"} · ${when(c.created_at)}`))
             .child(this.mdView(`bk-cm-${issue.id}-${k}`, c.text ?? "", 12.5))))))
-        .child(this.beadList(t, "rel", "Related", related, null, (x) => `${x.dir} ${depType(x).replace(/-/g, " ")}`) ?? div()));
+        .child(this.beadList(t, "rel", "Related", related, null, (x) => `${x.dir} ${depType(x).replace(/-/g, " ")}`) ?? div()))
+      .when(Boolean(this.root?.beads), (el) => el.child(this.composerBar(t, issue)));
   }
 }
